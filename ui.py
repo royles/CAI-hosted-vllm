@@ -1,11 +1,12 @@
-"""Gradio chat page for the vLLM server started by serve.py.
+"""Gradio chat page for the vLLM application started by serve.py.
 
-Cloudera AI proxies CDSW_APP_PORT, so Gradio listens on
-127.0.0.1:$CDSW_APP_PORT. vLLM stays on VLLM_PORT (default 8000).
+This file is its own Cloudera AI application, in a separate container
+from serve.py. Gradio listens on 127.0.0.1:$CDSW_APP_PORT.
 
-When this page runs on a worker, set
-VLLM_BASE_URL=http://$CDSW_MASTER_IP:$VLLM_PORT/v1
-so the client calls the master instead of the worker's loopback.
+The two containers do not share a network namespace, so this page
+cannot call vLLM on loopback. Set VLLM_BASE_URL to the serve
+application's OpenAI base URL, for example
+https://<serve-subdomain>.$CDSW_DOMAIN/v1.
 """
 
 import json
@@ -16,13 +17,13 @@ import gradio as gr
 
 # Same id serve.py passes to `vllm serve`.
 MODEL = "meta-llama/Llama-3.2-3B-Instruct"
-VLLM_PORT = os.environ.get("VLLM_PORT", "8000")
+# This container's proxied port. Independent of the port serve.py binds.
 APP_PORT = int(os.environ.get("CDSW_APP_PORT", "8090"))
-BASE_URL = os.environ.get("VLLM_BASE_URL", f"http://127.0.0.1:{VLLM_PORT}/v1")
+BASE_URL = os.environ.get("VLLM_BASE_URL", "").strip()
 
 
 def probe():
-    """Confirm the UI libraries and that vLLM is already answering."""
+    """Confirm the UI libraries and that the other app's vLLM is answering."""
     print("--- dependency probe ---")
     print("gradio", gr.__version__)
     try:
@@ -33,11 +34,12 @@ def probe():
         print("run install.py in this environment first")
         raise SystemExit(1)
 
-    if str(APP_PORT) == str(VLLM_PORT):
-        raise SystemExit(
-            f"CDSW_APP_PORT ({APP_PORT}) matches VLLM_PORT. "
-            "They must be different ports."
-        )
+    print(f"Gradio will listen on http://127.0.0.1:{APP_PORT}")
+    if not BASE_URL:
+        domain = os.environ.get("CDSW_DOMAIN", "<CDSW_DOMAIN>")
+        print("Set VLLM_BASE_URL to the serve application's OpenAI URL.")
+        print(f"Example: https://<serve-subdomain>.{domain}/v1")
+        raise SystemExit(1)
 
     url = BASE_URL.rstrip("/") + "/models"
     print("checking", url)
@@ -46,7 +48,7 @@ def probe():
             body = json.loads(response.read().decode())
     except Exception as exc:
         print(f"vLLM is not reachable at {BASE_URL}: {exc}")
-        print("Start serve.py in this session, then run ui.py again.")
+        print("Start the serve.py application, and point VLLM_BASE_URL at it.")
         raise SystemExit(1)
 
     ids = [item.get("id") for item in body.get("data", [])]

@@ -1,11 +1,12 @@
 """Serve Llama 3.2 3B Instruct with vLLM on one T1-class GPU.
 
+This file is one Cloudera AI application. ui.py is a second application.
+Each runs in its own container, and Cloudera AI proxies whichever port
+is in CDSW_APP_PORT, so this process listens on 127.0.0.1:$CDSW_APP_PORT.
+
 A T1-class card here is a single ~16 GB GPU such as an NVIDIA T4
 (compute capability 7.5). The weights are about 6 GB in float16, so the
 model fits on that card with no quantization and no tensor parallel.
-
-ui.py is the page Cloudera AI proxies, so this process listens on
-127.0.0.1:$VLLM_PORT (default 8000) and does not take CDSW_APP_PORT.
 
 Llama 3.2 3B Instruct can emit JSON tool calls. It has no thinking or
 reasoning channel, so there is no --reasoning-parser.
@@ -18,17 +19,9 @@ import sys
 
 # Keep this id identical in ui.py. vLLM publishes it as the model name.
 MODEL = "meta-llama/Llama-3.2-3B-Instruct"
+# Bind loopback only. The platform proxies CDSW_APP_PORT to this container.
 HOST = "127.0.0.1"
-PORT = int(os.environ.get("VLLM_PORT", "8000"))
-
-
-def check_port():
-    app_port = os.environ.get("CDSW_APP_PORT")
-    if app_port and int(app_port) == PORT:
-        raise SystemExit(
-            f"VLLM_PORT ({PORT}) is the same as CDSW_APP_PORT. "
-            "The Gradio UI needs the app port. Choose another VLLM_PORT."
-        )
+PORT = int(os.environ.get("CDSW_APP_PORT", "8090"))
 
 
 def probe():
@@ -95,7 +88,7 @@ if gib < 14:
 
 
 def main():
-    check_port()
+    print(f"vLLM will listen on http://{HOST}:{PORT}")
     if shutil.which("vllm") is None:
         raise SystemExit("vllm is not on PATH. Run install.py first.")
     probe()
