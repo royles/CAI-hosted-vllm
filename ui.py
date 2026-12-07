@@ -3,65 +3,86 @@
 This file is its own Cloudera AI application, in a separate container
 from serve.py. Gradio listens on 127.0.0.1:$CDSW_APP_PORT.
 
-The two containers do not share a network namespace, so this page
-cannot call vLLM on loopback. Set VLLM_BASE_URL to the serve
-application's OpenAI base URL, for example
+The page always starts, even with no endpoint. The endpoint and model
+are fields on the page, so they can be set or changed at any time.
+The endpoint field starts from VLLM_BASE_URL, which should be the
+serve application's OpenAI base URL, for example
 https://<serve-subdomain>.$CDSW_DOMAIN/v1.
+
+The two containers do not share a network namespace, so this page
+cannot reach vLLM on loopback.
 """
 
-import json
 import os
-import urllib.request
 
 import gradio as gr
+from openai import OpenAI
 
 # Same id serve.py passes to `vllm serve`.
-MODEL = "meta-llama/Llama-3.2-3B-Instruct"
+DEFAULT_MODEL = "meta-llama/Llama-3.2-3B-Instruct"
 # This container's proxied port. Independent of the port serve.py binds.
 APP_PORT = int(os.environ.get("CDSW_APP_PORT", "8090"))
-BASE_URL = os.environ.get("VLLM_BASE_URL", "").strip()
+# Optional. Empty means "set it on the page".
+DEFAULT_ENDPOINT = os.environ.get("VLLM_BASE_URL", "").strip()
+# vLLM ignores the key unless serve.py is given one, but the client needs a value.
+API_KEY = os.environ.get("VLLM_API_KEY", "EMPTY")
 
 
-def probe():
-    """Confirm the UI libraries and that the other app's vLLM is answering."""
-    print("--- dependency probe ---")
-    print("gradio", gr.__version__)
+def client_for(endpoint):
+    return OpenAI(base_url=endpoint.strip().rstrip("/") + "/", api_key=API_KEY, timeout=60)
+
+
+def check(endpoint):
+    """Report whether the endpoint answers and which models it serves."""
+    if not endpoint.strip():
+        return "No endpoint set. Enter the serve application's /v1 URL."
     try:
-        import openai
-        print("openai", openai.__version__)
+        ids = [model.id for model in client_for(endpoint).models.list().data]
     except Exception as exc:
-        print("openai client is not importable:", exc)
-        print("run install.py in this environment first")
-        raise SystemExit(1)
+        return f"Not reachable: {exc}"
+    return "Reachable. Models: " + (", ".join(ids) or "(none)")
 
-    print(f"Gradio will listen on http://127.0.0.1:{APP_PORT}")
-    if not BASE_URL:
-        domain = os.environ.get("CDSW_DOMAIN", "<CDSW_DOMAIN>")
-        print("Set VLLM_BASE_URL to the serve application's OpenAI URL.")
-        print(f"Example: https://<serve-subdomain>.{domain}/v1")
-        raise SystemExit(1)
 
-    url = BASE_URL.rstrip("/") + "/models"
-    print("checking", url)
+def chat(message, history, endpoint, model):
+    if not endpoint.strip():
+        yield "No endpoint set. Enter the serve application's /v1 URL above."
+        return
+    messages = history + [{"role": "user", "content": message}]
+    reply = ""
     try:
-        with urllib.request.urlopen(url, timeout=10) as response:
-            body = json.loads(response.read().decode())
+        stream = client_for(endpoint).chat.completions.create(
+            model=model.strip() or DEFAULT_MODEL,
+            messages=messages,
+            stream=True,
+        )
+        for chunk in stream:
+            if chunk.choices and chunk.choices[0].delta.content:
+                reply += chunk.choices[0].delta.content
+                yield reply
     except Exception as exc:
-        print(f"vLLM is not reachable at {BASE_URL}: {exc}")
-        print("Start the serve.py application, and point VLLM_BASE_URL at it.")
-        raise SystemExit(1)
-
-    ids = [item.get("id") for item in body.get("data", [])]
-    print("models:", ", ".join(str(item) for item in ids) or "(none)")
-    if MODEL not in ids:
-        print(f"warning: {MODEL} is not served by this vLLM process")
+        yield f"Request to {endpoint} failed: {exc}"
 
 
-probe()
+with gr.Blocks(title="Llama 3.2 3B chat") as demo:
+    gr.Markdown("## Llama 3.2 3B chat")
+    with gr.Row():
+        endpoint = gr.Textbox(
+            label="vLLM endpoint",
+            value=DEFAULT_ENDPOINT,
+            placeholder="https://<serve-subdomain>.<CDSW_DOMAIN>/v1",
+            scale=3,
+        )
+        model = gr.Textbox(label="Model", value=DEFAULT_MODEL, scale=2)
+    with gr.Row():
+        check_button = gr.Button("Check endpoint", scale=0)
+        status = gr.Textbox(
+            label="Status",
+            value="" if DEFAULT_ENDPOINT else "No endpoint set.",
+            interactive=False,
+            scale=4,
+        )
+    check_button.click(check, inputs=endpoint, outputs=status)
+    gr.ChatInterface(chat, additional_inputs=[endpoint, model])
 
-# Trailing slash so clients join /chat/completions onto /v1/ rather than
-# replacing the /v1 path segment.
-gr.load_chat(BASE_URL.rstrip("/") + "/", model=MODEL).launch(
-    server_name="127.0.0.1",
-    server_port=APP_PORT,
-)
+print(f"Gradio will listen on http://127.0.0.1:{APP_PORT}")
+demo.launch(server_name="127.0.0.1", server_port=APP_PORT)
